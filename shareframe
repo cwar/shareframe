@@ -183,11 +183,21 @@ class CapturedWindow:
         bus.connect("message::error", self._on_bus_error)
         bus.connect("message::eos", lambda b, m: self._end())
         bus.connect("message::state-changed", self._on_state_changed)
-        self.widget = self.pipeline.get_by_name("sink").get_property("widget")
+        sink = self.pipeline.get_by_name("sink")
+        self.widget = sink.get_property("widget")
         self.widget.set_hexpand(True)
         self.widget.set_vexpand(True)
+        # Track frame arrival via a pad probe on the sink's input
+        pad = sink.get_static_pad("sink")
+        if pad:
+            pad.add_probe(Gst.PadProbeType.BUFFER, self._on_buffer_probe, None)
         self._last_buffer_time = GLib.get_monotonic_time()
         return self.widget
+
+    def _on_buffer_probe(self, pad, info, data):
+        """Pad probe: stamp every arriving frame so health check can detect stale streams."""
+        self._last_buffer_time = GLib.get_monotonic_time()
+        return Gst.PadProbeReturn.OK
 
     def play(self):  self.pipeline and self.pipeline.set_state(Gst.State.PLAYING)
     def pause(self): self.pipeline and self.pipeline.set_state(Gst.State.PAUSED)
@@ -426,16 +436,21 @@ class ShareFrame(Gtk.ApplicationWindow):
         except:
             return True  # Can't reach hyprctl, skip this tick
 
-        # Find dead captures (window gone from Hyprland, or pipeline unhealthy)
+        # Find dead captures:
+        #  1. Window closed in Hyprland (address gone)
+        #  2. Stream died — no frames received for 5+ seconds
+        # NOTE: do NOT check pipeline state here.  gtksink reports
+        # non-PLAYING when the widget is off-screen (workspace switch),
+        # which is a false positive.  Bus error / EOS callbacks handle
+        # actual pipeline failures.
+        now = GLib.get_monotonic_time()
+        STALE_THRESHOLD = 5_000_000  # 5 seconds in microseconds
         dead = []
         for cap in self.captures:
-            gone = False
             if cap.address and cap.address not in live_addrs:
-                gone = True  # Window closed in Hyprland
-            elif not cap.is_healthy() and not cap._ended:
-                gone = True  # Pipeline died
-            if gone:
-                dead.append(cap)
+                dead.append(cap)  # Window closed
+            elif not cap._ended and (now - cap._last_buffer_time) > STALE_THRESHOLD:
+                dead.append(cap)  # Stream dead — no frames for 5s
 
         # Remove dead captures (iterate copy since _rm mutates the list)
         for cap in dead:
