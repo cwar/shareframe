@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# ShareFrame click-to-pick window selector for xdg-desktop-portal-hyprland.
+#
+# Uses hyprpicker to freeze screen with crosshair cursor, then slurp -r
+# to snap-select a window by clicking on it (same UX as the screenshot tool).
+#
+# Protocol:
+#   Input:  XDPH_WINDOW_SHARING_LIST env var
+#   Output: [SELECTION]{flags}/{type}:{data}   on stdout
+
+set -euo pipefail
+
+# ── Build XDPH address → handle map ─────────────────────────────────
+# XDPH format: {handle}[HC>]{class}[HT>]{title}[HE>]{address}[HA>]...
+
+declare -A XDPH_HANDLE_FOR  # hex_address -> handle
+RAW="${XDPH_WINDOW_SHARING_LIST:-}"
+
+while [[ -n "$RAW" && "$RAW" == *"[HC>"* ]]; do
+    handle="${RAW%%\[HC\>]*}";  RAW="${RAW#*\[HC\>]}"
+    class="${RAW%%\[HT\>]*}";   RAW="${RAW#*\[HT\>]}"
+    title="${RAW%%\[HE\>]*}";   RAW="${RAW#*\[HE\>]}"
+    address="${RAW%%\[HA\>]*}";  RAW="${RAW#*\[HA\>]}"
+
+    hex=$(printf "0x%x" "$address" 2>/dev/null || echo "")
+    [[ -n "$hex" ]] && XDPH_HANDLE_FOR["$hex"]="$handle"
+done
+
+# ── Get visible window rects for slurp ───────────────────────────────
+
+ACTIVE_WS=$(hyprctl monitors -j | jq -r '.[] | select(.focused) | .activeWorkspace.id')
+
+# Build "X,Y WxH" rects for all visible windows (excluding shareframe)
+RECTS=$(hyprctl -j clients | jq -r --argjson ws "$ACTIVE_WS" '
+    .[] | select(.workspace.id == $ws and .mapped == true and .class != "shareframe")
+    | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"')
+
+if [[ -z "$RECTS" ]]; then
+    notify-send "ShareFrame" "No visible windows to pick" -t 2000
+    exit 1
+fi
+
+# ── Freeze screen + crosshair, click to select ──────────────────────
+
+hyprpicker -r -z >/dev/null 2>&1 &
+HPID=$!
+sleep 0.1
+
+SELECTION=$(echo "$RECTS" | slurp -r \
+    -b 00000066 -c 00ff88cc -s 00ff8833 -w 3 \
+    -f "%x,%y %wx%h" 2>/dev/null) || { kill $HPID 2>/dev/null; exit 1; }
+
+kill $HPID 2>/dev/null
+wait $HPID 2>/dev/null
+
+[[ -z "$SELECTION" ]] && exit 1
+
+# ── Match clicked rect to Hyprland window ────────────────────────────
+
+SEL_X="${SELECTION%%,*}"
+_rest="${SELECTION#*,}"
+SEL_Y="${_rest%% *}"
+
+WINDOW_JSON=$(hyprctl -j clients | jq -c --argjson x "$SEL_X" --argjson y "$SEL_Y" --argjson ws "$ACTIVE_WS" '
+    .[] | select(.workspace.id == $ws and .at[0] == $x and .at[1] == $y)' | head -1)
+
+if [[ -z "$WINDOW_JSON" ]]; then
+    notify-send "ShareFrame" "Couldn't identify window at click" -t 2000
+    exit 1
+fi
+
+WIN_ADDR=$(echo "$WINDOW_JSON" | jq -r '.address')
+WIN_CLASS=$(echo "$WINDOW_JSON" | jq -r '.class')
+WIN_TITLE=$(echo "$WINDOW_JSON" | jq -r '.title')
+
+# ── Find XDPH handle for this window ────────────────────────────────
+
+XDPH_HANDLE="${XDPH_HANDLE_FOR[$WIN_ADDR]:-}"
+
+if [[ -z "$XDPH_HANDLE" ]]; then
+    notify-send "ShareFrame" "Window not in portal's capture list" -t 2000
+    exit 1
+fi
+
+# ── Write selection info for ShareFrame naming ───────────────────────
+
+# Build friendly display name
+DISPLAY_NAME=""
+
+# Ghostty: try tmux session mapping (sorted by stableId ↔ tmux client PID)
+if [[ "${WIN_CLASS,,}" == *ghostty* ]]; then
+    mapfile -t TMUX_LINES < <(tmux list-clients -F '#{client_pid} #{window_name}' 2>/dev/null | sort -n || true)
+    mapfile -t GHOSTTY_ADDRS < <(hyprctl -j clients 2>/dev/null | \
+        jq -r '[.[] | select(.class | ascii_downcase | contains("ghostty"))] | sort_by(.stableId) | .[].address')
+
+    if [[ ${#TMUX_LINES[@]} -eq ${#GHOSTTY_ADDRS[@]} && ${#TMUX_LINES[@]} -gt 0 ]]; then
+        for i in "${!GHOSTTY_ADDRS[@]}"; do
+            if [[ "${GHOSTTY_ADDRS[$i]}" == "$WIN_ADDR" ]]; then
+                wname="${TMUX_LINES[$i]#* }"
+                DISPLAY_NAME="  $wname"
+                break
+            fi
+        done
+    fi
+fi
+
+if [[ -z "$DISPLAY_NAME" ]]; then
+    if [[ -n "$WIN_TITLE" && "$WIN_TITLE" != "$WIN_CLASS" && "$WIN_TITLE" != "Ghostty" ]]; then
+        DISPLAY_NAME="$WIN_CLASS — ${WIN_TITLE:0:55}"
+    else
+        DISPLAY_NAME="$WIN_CLASS"
+    fi
+fi
+
+printf '{"address":"%s","class":"%s","title":"%s","display":"%s"}' \
+    "$WIN_ADDR" "$WIN_CLASS" "$WIN_TITLE" "$DISPLAY_NAME" \
+    > /tmp/shareframe-picked.json 2>/dev/null
+
+# ── Return XDPH selection ────────────────────────────────────────────
+# 'r' flag = auto-enable restore token
+
+echo "[SELECTION]r/window:${XDPH_HANDLE}"

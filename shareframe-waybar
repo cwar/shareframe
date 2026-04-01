@@ -1,0 +1,13 @@
+#!/bin/bash
+# Waybar custom module for ShareFrame
+STATE="/tmp/shareframe-$(id -u).state"
+SOCK="/tmp/shareframe-$(id -u).sock"
+
+# Only show if ShareFrame is actually running
+if [ -S "$SOCK" ] && [ -f "$STATE" ]; then
+    cat "$STATE"
+else
+    # Clean up stale state
+    rm -f "$STATE" 2>/dev/null
+    echo '{"text": ""}'
+fi

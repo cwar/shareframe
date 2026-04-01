@@ -1,0 +1,737 @@
+#!/usr/bin/python3
+"""
+ShareFrame — Virtual window container for screen sharing on Wayland/Hyprland.
+
+Captures windows via PipeWire for perfect per-window mirroring (any workspace,
+any z-order).  Uses its own OBS-style dropdown with tmux session names and
+icons.  The Hyprland portal shows a brief consent picker per window.
+
+Usage:
+    shareframe                    Launch the container
+    shareframe grab               Capture the focused window (for hotkeys)
+    shareframe next / prev        Cycle captured windows
+    shareframe remove             Release the active window
+    shareframe list               List captured windows
+    shareframe quit               Close
+
+Hyprland hotkeys (add to ~/.config/hypr/hyprland.conf):
+    bind = SUPER SHIFT, S, exec, shareframe
+    bind = SUPER SHIFT, A, exec, shareframe grab
+    bind = SUPER SHIFT, bracketright, exec, shareframe next
+    bind = SUPER SHIFT, bracketleft, exec, shareframe prev
+"""
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gst", "1.0")
+from gi.repository import Gtk, Gst, GLib, Gdk, Gio
+
+import argparse, json, os, random, signal, socket, subprocess, sys, threading
+Gst.init(None)
+
+APP_NAME = "ShareFrame"
+SOCKET_PATH = f"/tmp/shareframe-{os.getuid()}.sock"
+SHARE_TAG = "shareframe"
+SHARE_TAG_ACTIVE = "shareframe-active"
+SHARE_BORDER = "rgb(306040)"
+SHARE_BORDER_ACTIVE = "rgb(00ff88) rgb(00ffcc) 45deg"
+PORTAL_BUS = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+
+# ── Hyprland helpers ─────────────────────────────────────────────────────
+
+def _hypr(*a):
+    return subprocess.run(["hyprctl", *a], capture_output=True, text=True, timeout=2)
+
+def _hypr_j(*a):
+    r = _hypr("-j", *a)
+    return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+
+def hypr_clients():        return _hypr_j("clients") or []
+def hypr_active():         return _hypr_j("activewindow")
+def hypr_active_ws():
+    ws = _hypr_j("activeworkspace")
+    return ws["id"] if ws else 1
+
+def hypr_tag(addr, add=True):
+    if add: _hypr("dispatch", "tagwindow", f"+{SHARE_TAG}", f"address:{addr}")
+    else:   _hypr("dispatch", "tagwindow", "--", f"-{SHARE_TAG}", f"address:{addr}")
+
+def hypr_border_rule():
+    _hypr("keyword", f"windowrule border_color {SHARE_BORDER}, match:tag {SHARE_TAG}")
+    _hypr("keyword", f"windowrule border_color {SHARE_BORDER_ACTIVE}, match:tag {SHARE_TAG_ACTIVE}")
+
+def hypr_tag_active(addr, add=True):
+    if add: _hypr("dispatch", "tagwindow", f"+{SHARE_TAG_ACTIVE}", f"address:{addr}")
+    else:   _hypr("dispatch", "tagwindow", "--", f"-{SHARE_TAG_ACTIVE}", f"address:{addr}")
+
+def hypr_hide_from_share():
+    """Hide ShareFrame from screen share pickers so you can't capture yourself."""
+    _hypr("keyword", "windowrule no_screen_share on, match:class shareframe")
+
+# ── CSS ──────────────────────────────────────────────────────────────────
+
+CSS = """
+window { background-color: #0d1117; }
+headerbar           { background: #161b22; border-bottom: 1px solid #30363d; }
+headerbar button    { background: #21262d; color: #c9d1d9;
+                      border: 1px solid #30363d; border-radius: 6px;
+                      padding: 2px 14px; min-height: 28px; }
+headerbar button:hover { background: #30363d; }
+.tab-bar            { background: #161b22; padding: 6px 8px;
+                      border-bottom: 1px solid #21262d; }
+.tab-btn            { background: #21262d; color: #8b949e;
+                      border: 1px solid #30363d; border-radius: 6px;
+                      padding: 3px 16px; font-size: 13px; min-height: 24px; }
+.tab-btn:hover      { background: #30363d; color: #c9d1d9; }
+.tab-active         { background: #1f6feb; color: #fff;
+                      border-color: #1f6feb; font-weight: bold; }
+.tab-active:hover   { background: #388bfd; }
+.status-bar         { background: #0d1117; border-top: 1px solid #21262d;
+                      padding: 2px 12px; }
+.status-label       { color: #484f58; font-size: 12px; }
+"""
+
+# ── Portal ScreenCast ────────────────────────────────────────────────────
+
+class Portal:
+    def __init__(self, on_ready, on_error):
+        self.on_ready = on_ready
+        self.on_error = on_error
+        self.session = None
+        self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.sender = self.conn.get_unique_name().replace(".", "_").replace(":", "")
+        self._n = 0
+
+    def _tok(self):
+        self._n += 1; return f"sf{self._n}"
+
+    def _proxy(self):
+        return Gio.DBusProxy.new_sync(self.conn, Gio.DBusProxyFlags.NONE, None,
+            PORTAL_BUS, PORTAL_PATH, "org.freedesktop.portal.ScreenCast", None)
+
+    def _sub(self, tok, cb):
+        self.conn.signal_subscribe(PORTAL_BUS, "org.freedesktop.portal.Request",
+            "Response", f"/org/freedesktop/portal/desktop/request/{self.sender}/{tok}",
+            None, Gio.DBusSignalFlags.NO_MATCH_RULE, cb, None)
+
+    def capture(self):
+        t = self._tok(); st = f"sf_s{random.randint(1000,9999)}"
+        self._sub(t, self._s1)
+        try:
+            self._proxy().call_sync("CreateSession", GLib.Variant("(a{sv})", [{
+                "handle_token": GLib.Variant("s", t),
+                "session_handle_token": GLib.Variant("s", st),
+            }]), Gio.DBusCallFlags.NONE, -1, None)
+        except Exception as e: self.on_error(str(e))
+
+    def _s1(self, c, s, p, i, sg, params, _):
+        if params.get_child_value(0).get_uint32() != 0:
+            GLib.idle_add(self.on_error, "Session cancelled"); return
+        self.session = params.get_child_value(1).lookup_value("session_handle", None).get_string()
+        t = self._tok(); self._sub(t, self._s2)
+        try:
+            self._proxy().call_sync("SelectSources", GLib.Variant("(oa{sv})", [self.session, {
+                "handle_token": GLib.Variant("s", t),
+                "types": GLib.Variant("u", 7),  # 7 = all (MONITOR|WINDOW|VIRTUAL)
+                "persist_mode": GLib.Variant("u", 2),  # persist until revoked
+                "cursor_mode": GLib.Variant("u", 2),  # embedded cursor
+            }]), Gio.DBusCallFlags.NONE, -1, None)
+        except Exception as e: GLib.idle_add(self.on_error, str(e))
+
+    def _s2(self, c, s, p, i, sg, params, _):
+        if params.get_child_value(0).get_uint32() != 0:
+            GLib.idle_add(self.on_error, "Cancelled"); return
+        t = self._tok(); self._sub(t, self._s3)
+        try:
+            self._proxy().call_sync("Start", GLib.Variant("(osa{sv})", [self.session, "", {
+                "handle_token": GLib.Variant("s", t),
+            }]), Gio.DBusCallFlags.NONE, -1, None)
+        except Exception as e: GLib.idle_add(self.on_error, str(e))
+
+    def _s3(self, c, s, p, i, sg, params, _):
+        if params.get_child_value(0).get_uint32() != 0:
+            GLib.idle_add(self.on_error, "Cancelled"); return
+        sv = params.get_child_value(1).lookup_value("streams", None)
+        if not sv or sv.n_children() == 0:
+            GLib.idle_add(self.on_error, "No streams"); return
+        for j in range(sv.n_children()):
+            nid = sv.get_child_value(j).get_child_value(0).get_uint32()
+            GLib.idle_add(self.on_ready, nid, self.session)
+
+# ── CapturedWindow (GStreamer) ───────────────────────────────────────────
+
+class CapturedWindow:
+    def __init__(self, node_id, session, name, address=None, on_ended=None):
+        self.node_id = node_id
+        self.session = session
+        self.name = name
+        self.address = address
+        self.on_ended = on_ended
+        self.pipeline = None
+        self.widget = None
+        self._ended = False
+        self._last_buffer_time = 0
+
+    def build(self):
+        self.pipeline = Gst.parse_launch(
+            f"pipewiresrc path={self.node_id} do-timestamp=true keepalive-time=1000 "
+            f"resend-last=true always-copy=true min-buffers=2 max-buffers=4 ! "
+            f"videoconvert ! gtksink name=sink sync=false")
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self._on_bus_error)
+        bus.connect("message::eos", lambda b, m: self._end())
+        bus.connect("message::state-changed", self._on_state_changed)
+        self.widget = self.pipeline.get_by_name("sink").get_property("widget")
+        self.widget.set_hexpand(True)
+        self.widget.set_vexpand(True)
+        self._last_buffer_time = GLib.get_monotonic_time()
+        return self.widget
+
+    def play(self):  self.pipeline and self.pipeline.set_state(Gst.State.PLAYING)
+    def pause(self): self.pipeline and self.pipeline.set_state(Gst.State.PAUSED)
+
+    def destroy(self):
+        """Non-blocking pipeline teardown with timeout fallback."""
+        self._ended = True
+        p = self.pipeline
+        self.pipeline = None
+        if not p:
+            return
+        # Try async NULL first — don't block GTK main loop
+        p.set_state(Gst.State.NULL)
+        ret = p.get_state(timeout=500 * Gst.MSECOND)  # 500ms max
+        if ret[0] == Gst.StateChangeReturn.ASYNC:
+            # Pipeline is hung — force it in a thread so GTK stays responsive
+            def _force_kill():
+                try:
+                    p.set_state(Gst.State.NULL)
+                    p.get_state(timeout=2 * Gst.SECOND)
+                except: pass
+            threading.Thread(target=_force_kill, daemon=True).start()
+
+    def is_healthy(self):
+        """Check if the pipeline is still producing frames."""
+        if self._ended or not self.pipeline:
+            return False
+        _, state, _ = self.pipeline.get_state(timeout=0)
+        if state not in (Gst.State.PLAYING, Gst.State.PAUSED):
+            return False
+        # Query position to see if the source is alive
+        try:
+            ok, pos = self.pipeline.query_position(Gst.Format.TIME)
+            if ok and pos > 0:
+                self._last_buffer_time = GLib.get_monotonic_time()
+        except:
+            pass
+        return True
+
+    def _on_bus_error(self, bus, msg):
+        err, dbg = msg.parse_error()
+        # PipeWire node disappearing shows up as various errors
+        self._end()
+
+    def _on_state_changed(self, bus, msg):
+        if msg.src != self.pipeline:
+            return
+        _, new, pending = msg.parse_state_changed()
+        # If pipeline unexpectedly drops to NULL/READY while we expect PLAYING
+        if not self._ended and new in (Gst.State.NULL, Gst.State.READY) and pending == Gst.State.VOID_PENDING:
+            self._end()
+
+    def _end(self):
+        if self._ended:
+            return
+        self._ended = True
+        if self.on_ended: GLib.idle_add(self.on_ended, self)
+
+# ── ShareFrame ───────────────────────────────────────────────────────────
+
+class ShareFrame(Gtk.ApplicationWindow):
+    def __init__(self, app, w=1920, h=1080):
+        super().__init__(application=app, title=APP_NAME)
+        self.set_default_size(w, h)
+        self.captures: list[CapturedWindow] = []
+        self.active = -1
+        self._pending = False
+        self._pending_class = ""
+        self._pending_title = ""
+        self._pending_addr = None
+        self._health_timer = None
+        self.portal = Portal(self._on_stream, self._on_perr)
+        p = Gtk.CssProvider(); p.load_from_data(CSS.encode())
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._build_ui()
+        self.connect("key-press-event", self._on_key)
+        self.connect("delete-event", self._on_delete)
+        self.connect("destroy", self._cleanup)
+        hypr_border_rule()
+        hypr_hide_from_share()
+        # Start health monitor — checks every 2s for dead windows/pipelines
+        self._health_timer = GLib.timeout_add(2000, self._health_check)
+
+    def _build_ui(self):
+        hb = Gtk.HeaderBar(); hb.set_show_close_button(True)
+        hb.set_title(APP_NAME); hb.set_subtitle("Share this window in your video call")
+
+        # Portal picker button (captures any window perfectly)
+        self.add_btn = Gtk.Button(label="＋ Add")
+        self.add_btn.set_tooltip_text("Open window picker  (Ctrl+N)")
+        self.add_btn.connect("clicked", lambda _: self._add_window())
+        hb.pack_start(self.add_btn)
+
+        # Switch between captured windows
+        self.pick_btn = Gtk.MenuButton(label="▾ Switch")
+        self.pick_btn.set_tooltip_text("Switch displayed window  (Ctrl+P)")
+        self.pick_btn.set_sensitive(False)
+        self._build_popover()
+        hb.pack_start(self.pick_btn)
+
+        self.rem_btn = Gtk.Button(label="✕ Release"); self.rem_btn.set_tooltip_text("Ctrl+W")
+        self.rem_btn.connect("clicked", lambda _: self.remove_active()); self.rem_btn.set_sensitive(False)
+        hb.pack_end(self.rem_btn); self.set_titlebar(hb)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); self.add(vbox)
+        self.tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.tab_bar.get_style_context().add_class("tab-bar")
+        vbox.pack_start(self.tab_bar, False, False, 0); self.tab_bar.set_no_show_all(True)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(120)
+        vbox.pack_start(self.stack, True, True, 0)
+        empty = Gtk.Label(label="＋ Add to pick a window  ·  shareframe grab via hotkey")
+        empty.set_opacity(0.12); empty.set_valign(Gtk.Align.CENTER)
+        self.stack.add_named(empty, "__empty__"); self.stack.set_visible_child_name("__empty__")
+
+        self.status = Gtk.Label(label="Ready"); self.status.set_halign(Gtk.Align.START)
+        self.status.get_style_context().add_class("status-label")
+        sb = Gtk.Box(); sb.get_style_context().add_class("status-bar")
+        sb.pack_start(self.status, False, False, 0); vbox.pack_end(sb, False, False, 0)
+
+    # ── Add via portal picker ─────────────────────────────────────────
+
+    def _add_window(self):
+        if self._pending: return
+        self._pending = True; self.add_btn.set_sensitive(False)
+        self._pending_addr = None; self._pending_class = ""; self._pending_title = ""
+        self._set_status("Pick a window in the dialog…")
+        self.portal.capture()
+
+    # ── Switch dropdown (already-captured windows) ─────────────────
+
+    def _build_popover(self):
+        pop = Gtk.Popover(); self.pick_btn.set_popover(pop)
+        self.wl = Gtk.ListBox(); self.wl.set_selection_mode(Gtk.SelectionMode.NONE)
+        bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); bx.set_size_request(300, -1)
+        bx.pack_start(self.wl, True, True, 0); pop.add(bx); bx.show_all()
+        self.wl.connect("row-activated", self._on_pick)
+        pop.connect("show", self._populate_captured)
+
+    def _populate_captured(self, _):
+        """Populate dropdown with already-captured windows."""
+        for ch in self.wl.get_children(): self.wl.remove(ch)
+        for i, cap in enumerate(self.captures):
+            row = Gtk.ListBoxRow()
+            hb = Gtk.Box(spacing=8); hb.set_margin_start(10); hb.set_margin_end(10)
+            hb.set_margin_top(6); hb.set_margin_bottom(6)
+            marker = "● " if i == self.active else "  "
+            lbl = Gtk.Label(label=f"{marker}{cap.name}")
+            lbl.set_halign(Gtk.Align.START)
+            hb.pack_start(lbl, True, True, 0)
+            row.add(hb); row._idx = i; self.wl.add(row)
+        self.wl.show_all()
+
+    def _on_pick(self, _, row):
+        """Switch to a captured window."""
+        if not hasattr(row, "_idx"): return
+        self.pick_btn.get_popover().popdown()
+        self._activate(row._idx)
+
+
+    # ── Portal callbacks ─────────────────────────────────────────────────
+
+    def _on_stream(self, node_id, session):
+        self._pending = False; self.add_btn.set_sensitive(True)
+
+        # Determine window name and address
+        addr = self._pending_addr
+        if addr:
+            # Came from grab_focused — we already know the window
+            name = self._format_window_name(
+                self._pending_class, self._pending_title, addr)
+        else:
+            # Read selection info written by our custom picker
+            name, addr = self._read_picker_selection()
+            # Fallback: try PipeWire node metadata
+            if not name:
+                name, addr = self._identify_window(node_id)
+
+        if not name:
+            self._capture_counter = getattr(self, '_capture_counter', 0) + 1
+            name = f"Capture {self._capture_counter}"
+
+        # Reset pending state
+        self._pending_class = ""; self._pending_title = ""; self._pending_addr = None
+
+        cap = CapturedWindow(node_id, session, name, addr, self._on_ended)
+        widget = cap.build()
+        self.captures.append(cap)
+        sn = f"_c{id(cap)}_"
+        self.stack.add_named(widget, sn)
+
+        # Show widget BEFORE playing so gtksink has a realized surface
+        widget.show()
+        self.stack.set_visible_child_name(sn)
+
+        # Play this capture — keep ALL pipelines running so PipeWire
+        # continues delivering live frames (paused streams go stale)
+        cap.play()
+
+        # Move active highlight to the new capture
+        if 0 <= self.active < len(self.captures):
+            old = self.captures[self.active]
+            if old.address: hypr_tag_active(old.address, False)
+        self.active = len(self.captures) - 1
+        if addr:
+            hypr_tag(addr, True)
+            hypr_tag_active(addr, True)
+        self.rem_btn.set_sensitive(True)
+        self.pick_btn.set_sensitive(len(self.captures) >= 2)
+        self._tabs()
+        self._set_status(f"Sharing: {name}")
+        self._update_waybar()
+        self.show_all()
+        if len(self.captures) < 2: self.tab_bar.hide()
+
+    def _on_perr(self, msg):
+        self._pending = False; self.add_btn.set_sensitive(True)
+        self._set_status(msg)
+
+    def _on_ended(self, cap):
+        if cap in self.captures: self._rm(self.captures.index(cap))
+
+    # ── Health monitoring ────────────────────────────────────────────────
+
+    def _health_check(self):
+        """Periodic check: remove captures whose windows died or pipelines broke."""
+        if not self.captures:
+            return True  # Keep timer running
+
+        # Get current Hyprland window addresses
+        try:
+            clients = hypr_clients()
+            live_addrs = {c.get("address") for c in clients}
+        except:
+            return True  # Can't reach hyprctl, skip this tick
+
+        # Find dead captures (window gone from Hyprland, or pipeline unhealthy)
+        dead = []
+        for cap in self.captures:
+            gone = False
+            if cap.address and cap.address not in live_addrs:
+                gone = True  # Window closed in Hyprland
+            elif not cap.is_healthy() and not cap._ended:
+                gone = True  # Pipeline died
+            if gone:
+                dead.append(cap)
+
+        # Remove dead captures (iterate copy since _rm mutates the list)
+        for cap in dead:
+            if cap in self.captures:
+                idx = self.captures.index(cap)
+                self._set_status(f"Window closed: {cap.name}")
+                self._rm(idx)
+
+        return True  # Keep timer running
+
+    # ── Public API ───────────────────────────────────────────────────────
+
+    def grab_focused(self):
+        aw = hypr_active()
+        if not aw or not aw.get("address"):
+            self._set_status("No focused window"); return
+        if aw.get("pid") == os.getpid():
+            self._set_status("Use hotkey from another window"); return
+        for i, c in enumerate(self.captures):
+            if c.address == aw["address"]: self._activate(i); return
+        self._pending_addr = aw["address"]
+        self._pending_class = aw.get("class", "")
+        self._pending_title = aw.get("title", "")
+        self._pending = True; self.add_btn.set_sensitive(False)
+        display = self._pending_class or self._pending_title[:30]
+        self._set_status(f"Confirm {display} in the picker…")
+        self.portal.capture()
+
+    def remove_active(self):
+        if 0 <= self.active < len(self.captures): self._rm(self.active)
+
+    def next_window(self):
+        if len(self.captures) > 1: self._activate((self.active+1) % len(self.captures))
+
+    def prev_window(self):
+        if len(self.captures) > 1: self._activate((self.active-1) % len(self.captures))
+
+    def list_windows(self):
+        return [{"index":i,"name":c.name,"active":i==self.active} for i,c in enumerate(self.captures)]
+
+    # ── Internal ─────────────────────────────────────────────────────────
+
+    def _rm(self, idx):
+        if not (0 <= idx < len(self.captures)):
+            return
+        cap = self.captures.pop(idx)
+        try:
+            if cap.address:
+                hypr_tag(cap.address, False)
+                hypr_tag_active(cap.address, False)
+        except: pass
+        # Grab widget name BEFORE destroy (id(cap) stays valid)
+        sn = f"_c{id(cap)}_"
+        cap.destroy()
+        try:
+            ch = self.stack.get_child_by_name(sn)
+            if ch: self.stack.remove(ch)
+        except: pass
+        if self.captures:
+            self.active = min(idx, len(self.captures)-1); self._activate(self.active)
+        else:
+            self.active = -1
+            try: self.stack.set_visible_child_name("__empty__")
+            except: pass
+            self.rem_btn.set_sensitive(False); self._set_status("Ready")
+            self._update_waybar()
+        self.pick_btn.set_sensitive(len(self.captures) >= 2)
+        self._tabs()
+
+    def _activate(self, idx):
+        if not (0 <= idx < len(self.captures)): return
+        # Move the active border highlight
+        if 0 <= self.active < len(self.captures):
+            old = self.captures[self.active]
+            if old.address: hypr_tag_active(old.address, False)
+        self.active = idx; cap = self.captures[idx]
+        if cap.address: hypr_tag_active(cap.address, True)
+        cap.play()  # Ensure playing (no-op if already running)
+        self.stack.set_visible_child_name(f"_c{id(cap)}_")
+        self._tabs(); self._set_status(f"Sharing: {cap.name}")
+        self._update_waybar()
+
+    def _tabs(self):
+        for ch in self.tab_bar.get_children(): self.tab_bar.remove(ch)
+        if len(self.captures) < 2: self.tab_bar.hide(); return
+        self.tab_bar.show()
+        for i, c in enumerate(self.captures):
+            b = Gtk.Button(label=c.name); ctx = b.get_style_context(); ctx.add_class("tab-btn")
+            if i == self.active: ctx.add_class("tab-active")
+            b.connect("clicked", lambda _, idx=i: self._activate(idx))
+            self.tab_bar.pack_start(b, False, False, 0)
+        self.tab_bar.show_all()
+
+    def _on_delete(self, widget, event):
+        """Handle WM close (Super+W, close button, etc.) via force_quit."""
+        self.force_quit()
+        return True  # We handle teardown ourselves
+
+    def force_quit(self):
+        """Force-quit: tear down everything and exit even if pipelines are stuck."""
+        self._cleanup(None)
+        self.destroy()
+        # If GTK still won't die, bail after 2s
+        GLib.timeout_add(2000, lambda: os._exit(0))
+
+    def _on_key(self, _, ev):
+        c, s = bool(ev.state & Gdk.ModifierType.CONTROL_MASK), bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
+        if not c: return False
+        k = ev.keyval
+        if k == Gdk.KEY_n: self.add_btn.clicked()
+        elif k == Gdk.KEY_p: self.pick_btn.clicked()
+        elif k == Gdk.KEY_w: self.remove_active()
+        elif k == Gdk.KEY_q: self.force_quit()
+        elif k in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab): (self.prev_window if s else self.next_window)()
+        else:
+            n = k - Gdk.KEY_1
+            if 0 <= n < len(self.captures): self._activate(n)
+            else: return False
+        return True
+
+    def _read_picker_selection(self):
+        """Read window info written by shareframe-picker."""
+        picked_file = "/tmp/shareframe-picked.json"
+        try:
+            with open(picked_file) as f:
+                info = json.load(f)
+            os.unlink(picked_file)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None, None
+        addr = info.get("address") or None
+        display = info.get("display", "")
+        cls = info.get("class", "")
+        title = info.get("title", "")
+        # Use the picker's display name if it's good, otherwise format our own
+        if display and display not in ("", cls):
+            return display, addr
+        return self._format_window_name(cls, title, addr), addr
+
+    def _identify_window(self, node_id):
+        """Try to identify the captured window via PipeWire node metadata."""
+        try:
+            r = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=3)
+            if r.returncode != 0: return None, None
+            captured_addrs = {c.address for c in self.captures if c.address}
+            for obj in json.loads(r.stdout):
+                if obj.get("id") != node_id: continue
+                props = obj.get("info", {}).get("props", {})
+                media_name = props.get("media.name", "")
+                node_desc = props.get("node.description", "")
+                # Try to match PipeWire source against a Hyprland client
+                if media_name:
+                    for client in hypr_clients():
+                        cls = client.get("class", "")
+                        title = client.get("title", "")
+                        caddr = client.get("address", "")
+                        if caddr in captured_addrs: continue
+                        if (media_name.lower() == cls.lower()
+                                or media_name.lower() in title.lower()
+                                or cls.lower() in media_name.lower()):
+                            return self._format_window_name(cls, title, caddr), caddr
+                    # No Hyprland match \u2014 use PipeWire name directly
+                    if media_name.lower() not in ("", "unknown", "screencast"):
+                        return media_name, None
+                if node_desc:
+                    return node_desc, None
+                break  # Found our node, no useful name
+        except: pass
+        return None, None
+
+    def _format_window_name(self, cls, title, addr=None):
+        """Format a human-friendly window name from class/title/address."""
+        # Ghostty terminals: try tmux session name
+        if addr and "ghostty" in (cls or "").lower():
+            tmap = self._tmux_map()
+            tmux_name = tmap.get(addr)
+            if tmux_name: return tmux_name
+        # Standard: "class \u2014 title" or just class/title
+        if title and cls and title != cls:
+            return f"{cls} \u2014 {title[:40]}"
+        return cls or (title[:40] if title else None)
+
+    @staticmethod
+    def _tmux_map():
+        """Map Ghostty window address -> tmux window name via creation order."""
+        try:
+            r = subprocess.run(["tmux","list-clients","-F","#{client_pid} #{window_name}"],
+                               capture_output=True, text=True, timeout=2)
+            if r.returncode != 0: return {}
+        except: return {}
+        tc = sorted(((int(p), n) for p, n in (l.split(" ",1) for l in r.stdout.strip().split("\n") if " " in l)), key=lambda x: x[0])
+        gw = sorted((c for c in hypr_clients() if "ghostty" in c.get("class","").lower()), key=lambda c: c.get("stableId",0))
+        if len(gw) != len(tc): return {}
+        return {g["address"]: n for g, (_, n) in zip(gw, tc)}
+
+    def _set_status(self, t): self.status.set_text(t)
+
+    def _update_waybar(self):
+        """Write current sharing state for the waybar module."""
+        state_file = f"/tmp/shareframe-{os.getuid()}.state"
+        if 0 <= self.active < len(self.captures):
+            name = self.captures[self.active].name
+            data = json.dumps({"text": f"📡 {name}", "tooltip": f"ShareFrame: {name}", "class": "active"})
+        else:
+            data = json.dumps({"text": "", "class": ""})
+        try:
+            with open(state_file, "w") as f: f.write(data)
+            # Signal waybar to update (SIGRTMIN+12 = signal 44)
+            subprocess.run(["pkill", "-RTMIN+12", "waybar"], capture_output=True, timeout=1)
+        except: pass
+    def _cleanup(self, _):
+        # Stop health monitoring
+        if self._health_timer:
+            GLib.source_remove(self._health_timer)
+            self._health_timer = None
+        # Tear down all captures (non-blocking destroy)
+        for c in self.captures:
+            if c.address: hypr_tag(c.address, False)
+            c.destroy()
+        self.captures.clear()
+        self._update_waybar()
+
+# ── IPC ──────────────────────────────────────────────────────────────────
+
+class IPC:
+    def __init__(self, w): self.w = w; self.running = False; self.sock = None
+    def start(self):
+        if os.path.exists(SOCKET_PATH): os.unlink(SOCKET_PATH)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(SOCKET_PATH); self.sock.listen(5); self.sock.settimeout(1.0)
+        self.running = True; threading.Thread(target=self._loop, daemon=True).start()
+    def stop(self):
+        self.running = False
+        try: self.sock and self.sock.close()
+        except: pass
+        try: os.unlink(SOCKET_PATH)
+        except: pass
+    def _loop(self):
+        while self.running:
+            try:
+                c, _ = self.sock.accept(); d = c.recv(1024).decode().strip()
+                c.sendall(self._do(d).encode()); c.close()
+            except socket.timeout: continue
+            except OSError: break
+    def _do(self, cmd):
+        m = {"grab":self.w.grab_focused,"next":self.w.next_window,"prev":self.w.prev_window,
+             "remove":self.w.remove_active,"quit":self.w.force_quit}
+        if cmd in m: GLib.idle_add(m[cmd]); return "OK"
+        if cmd == "list":
+            e = threading.Event(); r = {}
+            def g(): r["d"] = self.w.list_windows(); e.set()
+            GLib.idle_add(g); e.wait(2); return json.dumps(r.get("d",[]))
+        if cmd == "ping": return "pong"
+        return f"ERR: {cmd}"
+
+def send_ipc(cmd):
+    if not os.path.exists(SOCKET_PATH): return None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(3)
+        s.connect(SOCKET_PATH); s.sendall(cmd.encode()); r = s.recv(8192).decode(); s.close()
+        return r
+    except: return None
+
+# ── App + CLI ────────────────────────────────────────────────────────────
+
+class App(Gtk.Application):
+    def __init__(self, w, h):
+        super().__init__(application_id="com.github.shareframe"); self._w = w; self._h = h; self.ipc = None
+    def do_activate(self):
+        win = ShareFrame(self, self._w, self._h); self.ipc = IPC(win); self.ipc.start()
+        win.show_all()
+        win.tab_bar.hide()
+        win.pick_btn.set_sensitive(False)
+        win.rem_btn.set_sensitive(False)
+    def do_shutdown(self):
+        if self.ipc: self.ipc.stop()
+        Gtk.Application.do_shutdown(self)
+
+def main():
+    p = argparse.ArgumentParser(prog="shareframe")
+    p.add_argument("command", nargs="?", choices=["grab","next","prev","remove","list","quit"])
+    p.add_argument("--width", type=int, default=1920); p.add_argument("--height", type=int, default=1080)
+    a = p.parse_args()
+    if a.command:
+        r = send_ipc(a.command)
+        if r is None: print("Not running. Launch: shareframe"); sys.exit(1)
+        if a.command == "list":
+            try: ws = json.loads(r)
+            except: print(r); return
+            for w in ws: print(f"  {'●' if w['active'] else ' '} [{w['index']}] {w['name']}")
+            if not ws: print("  (none)")
+        elif not r.startswith("OK"): print(r)
+        return
+    if send_ipc("ping") == "pong":
+        print("Already running"); _hypr("dispatch","focuswindow",f"title:{APP_NAME}"); sys.exit(0)
+    for el in ("pipewiresrc","gtksink","videoconvert"):
+        if not Gst.ElementFactory.find(el): print(f"Missing: {el}"); sys.exit(1)
+    signal.signal(signal.SIGINT, signal.SIG_DFL); App(a.width, a.height).run([])
+
+if __name__ == "__main__": main()
