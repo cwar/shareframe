@@ -11,6 +11,7 @@ Usage:
     shareframe grab               Capture the focused window (for hotkeys)
     shareframe next / prev        Cycle captured windows
     shareframe remove             Release the active window
+    shareframe rename <name>      Rename the active window
     shareframe list               List captured windows
     shareframe quit               Close
 
@@ -33,10 +34,11 @@ APP_NAME = "ShareFrame"
 SOCKET_PATH = f"/tmp/shareframe-{os.getuid()}.sock"
 SHARE_TAG = "shareframe"
 SHARE_TAG_ACTIVE = "shareframe-active"
-SHARE_BORDER = "rgb(306040)"
-SHARE_BORDER_ACTIVE = "rgb(00ff88) rgb(00ffcc) 45deg"
+SHARE_BORDER = "rgb(2d6b40)"
+SHARE_BORDER_ACTIVE = "rgb(00ff88)"
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
+PICKER_MODE_FILE = f"/tmp/shareframe-picker-mode-{os.getuid()}"
 
 # ── Hyprland helpers ─────────────────────────────────────────────────────
 
@@ -90,6 +92,12 @@ headerbar button:hover { background: #30363d; }
 .status-bar         { background: #0d1117; border-top: 1px solid #21262d;
                       padding: 2px 12px; }
 .status-label       { color: #484f58; font-size: 12px; }
+.edit-btn            { background: transparent; border: none; color: #484f58;
+                      padding: 0 4px; min-height: 20px; min-width: 20px; }
+.edit-btn:hover      { color: #c9d1d9; }
+.rename-entry        { background: #0d1117; color: #c9d1d9;
+                      border: 1px solid #30363d; border-radius: 4px;
+                      padding: 6px 10px; caret-color: #58a6ff; }
 """
 
 # ── Portal ScreenCast ────────────────────────────────────────────────────
@@ -102,76 +110,107 @@ class Portal:
         self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.sender = self.conn.get_unique_name().replace(".", "_").replace(":", "")
         self._n = 0
+        self._proxy_obj = None
 
     def _tok(self):
         self._n += 1; return f"sf{self._n}"
 
     def _proxy(self):
-        return Gio.DBusProxy.new_sync(self.conn, Gio.DBusProxyFlags.NONE, None,
-            PORTAL_BUS, PORTAL_PATH, "org.freedesktop.portal.ScreenCast", None)
+        if not self._proxy_obj:
+            self._proxy_obj = Gio.DBusProxy.new_sync(
+                self.conn, Gio.DBusProxyFlags.NONE, None,
+                PORTAL_BUS, PORTAL_PATH,
+                "org.freedesktop.portal.ScreenCast", None)
+        return self._proxy_obj
 
     def _sub(self, tok, cb):
         self.conn.signal_subscribe(PORTAL_BUS, "org.freedesktop.portal.Request",
             "Response", f"/org/freedesktop/portal/desktop/request/{self.sender}/{tok}",
             None, Gio.DBusSignalFlags.NO_MATCH_RULE, cb, None)
 
-    def capture(self):
+    def _call(self, method, args, on_fail_msg="Portal error"):
+        """Non-blocking D-Bus call — never freezes the UI."""
+        def _done(proxy, result, _):
+            try:
+                proxy.call_finish(result)
+            except Exception as e:
+                GLib.idle_add(self.on_error, f"{on_fail_msg}: {e}")
+        self._proxy().call(method, args, Gio.DBusCallFlags.NONE, 5000, None, _done, None)
+
+    def capture(self, restore_token=None):
+        self._restore_token = restore_token
         t = self._tok(); st = f"sf_s{random.randint(1000,9999)}"
         self._sub(t, self._s1)
-        try:
-            self._proxy().call_sync("CreateSession", GLib.Variant("(a{sv})", [{
-                "handle_token": GLib.Variant("s", t),
-                "session_handle_token": GLib.Variant("s", st),
-            }]), Gio.DBusCallFlags.NONE, -1, None)
-        except Exception as e: self.on_error(str(e))
+        self._call("CreateSession", GLib.Variant("(a{sv})", [{
+            "handle_token": GLib.Variant("s", t),
+            "session_handle_token": GLib.Variant("s", st),
+        }]), "CreateSession failed")
 
     def _s1(self, c, s, p, i, sg, params, _):
         if params.get_child_value(0).get_uint32() != 0:
             GLib.idle_add(self.on_error, "Session cancelled"); return
         self.session = params.get_child_value(1).lookup_value("session_handle", None).get_string()
         t = self._tok(); self._sub(t, self._s2)
-        try:
-            self._proxy().call_sync("SelectSources", GLib.Variant("(oa{sv})", [self.session, {
-                "handle_token": GLib.Variant("s", t),
-                "types": GLib.Variant("u", 7),  # 7 = all (MONITOR|WINDOW|VIRTUAL)
-                "persist_mode": GLib.Variant("u", 2),  # persist until revoked
-                "cursor_mode": GLib.Variant("u", 2),  # embedded cursor
-            }]), Gio.DBusCallFlags.NONE, -1, None)
-        except Exception as e: GLib.idle_add(self.on_error, str(e))
+        opts = {
+            "handle_token": GLib.Variant("s", t),
+            "types": GLib.Variant("u", 7),  # 7 = all (MONITOR|WINDOW|VIRTUAL)
+            "persist_mode": GLib.Variant("u", 2),  # persist until revoked
+            "cursor_mode": GLib.Variant("u", 2),  # embedded cursor
+        }
+        if self._restore_token:
+            opts["restore_token"] = GLib.Variant("s", self._restore_token)
+        self._call("SelectSources", GLib.Variant("(oa{sv})", [self.session, opts]),
+            "SelectSources failed")
 
     def _s2(self, c, s, p, i, sg, params, _):
         if params.get_child_value(0).get_uint32() != 0:
             GLib.idle_add(self.on_error, "Cancelled"); return
         t = self._tok(); self._sub(t, self._s3)
-        try:
-            self._proxy().call_sync("Start", GLib.Variant("(osa{sv})", [self.session, "", {
-                "handle_token": GLib.Variant("s", t),
-            }]), Gio.DBusCallFlags.NONE, -1, None)
-        except Exception as e: GLib.idle_add(self.on_error, str(e))
+        self._call("Start", GLib.Variant("(osa{sv})", [self.session, "", {
+            "handle_token": GLib.Variant("s", t),
+        }]), "Start failed")
 
     def _s3(self, c, s, p, i, sg, params, _):
         if params.get_child_value(0).get_uint32() != 0:
             GLib.idle_add(self.on_error, "Cancelled"); return
-        sv = params.get_child_value(1).lookup_value("streams", None)
+        res = params.get_child_value(1)
+        sv = res.lookup_value("streams", None)
         if not sv or sv.n_children() == 0:
             GLib.idle_add(self.on_error, "No streams"); return
+        # Extract restore token for transparent recapture on stream death
+        rt = None
+        try:
+            rtv = res.lookup_value("restore_token", GLib.VariantType.new("s"))
+            if rtv:
+                rt = rtv.get_string()
+        except:
+            pass
+        # Debug: trace token extraction
+        with open("/tmp/shareframe-debug.log", "a") as _f:
+            _f.write(f"_s3: token={rt!r} keys={[res.get_child_value(i).get_child_value(0).get_string() for i in range(res.n_children())]}\n")
         for j in range(sv.n_children()):
             nid = sv.get_child_value(j).get_child_value(0).get_uint32()
-            GLib.idle_add(self.on_ready, nid, self.session)
+            GLib.idle_add(self.on_ready, nid, self.session, rt)
 
 # ── CapturedWindow (GStreamer) ───────────────────────────────────────────
 
 class CapturedWindow:
-    def __init__(self, node_id, session, name, address=None, on_ended=None):
+    def __init__(self, node_id, session, name, address=None, on_ended=None,
+                 on_recapture=None, restore_token=None):
         self.node_id = node_id
         self.session = session
         self.name = name
         self.address = address
         self.on_ended = on_ended
+        self.on_recapture = on_recapture
+        self.restore_token = restore_token
         self.pipeline = None
         self.widget = None
         self._ended = False
         self._last_buffer_time = 0
+        self._restart_attempts = 0
+        self._max_restarts = 5
+        self._restarting = False
 
     def build(self):
         self.pipeline = Gst.parse_launch(
@@ -181,7 +220,7 @@ class CapturedWindow:
         bus = self.pipeline.get_bus()
         bus.add_signal_watch()
         bus.connect("message::error", self._on_bus_error)
-        bus.connect("message::eos", lambda b, m: self._end())
+        bus.connect("message::eos", self._on_eos)
         bus.connect("message::state-changed", self._on_state_changed)
         sink = self.pipeline.get_by_name("sink")
         self.widget = sink.get_property("widget")
@@ -197,29 +236,57 @@ class CapturedWindow:
     def _on_buffer_probe(self, pad, info, data):
         """Pad probe: stamp every arriving frame so health check can detect stale streams."""
         self._last_buffer_time = GLib.get_monotonic_time()
+        self._restart_attempts = 0  # Frames flowing — reset recovery counter
         return Gst.PadProbeReturn.OK
 
-    def play(self):  self.pipeline and self.pipeline.set_state(Gst.State.PLAYING)
-    def pause(self): self.pipeline and self.pipeline.set_state(Gst.State.PAUSED)
+    def play(self):
+        if not self._restarting and self.pipeline:
+            self.pipeline.set_state(Gst.State.PLAYING)
+
+    def pause(self):
+        if not self._restarting and self.pipeline:
+            self.pipeline.set_state(Gst.State.PAUSED)
+
+    def close_session(self):
+        """Close the portal session to free xdph resources/buffers."""
+        s = self.session
+        self.session = None
+        if not s:
+            return
+        try:
+            conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            conn.call_sync(PORTAL_BUS, s,
+                "org.freedesktop.portal.Session", "Close",
+                None, None, Gio.DBusCallFlags.NONE, 2000, None)
+        except: pass
 
     def destroy(self):
-        """Non-blocking pipeline teardown with timeout fallback."""
+        """Fully non-blocking pipeline teardown — never blocks GTK."""
         self._ended = True
         p = self.pipeline
+        s = self.session
         self.pipeline = None
-        if not p:
+        self.session = None
+        if not p and not s:
             return
-        # Try async NULL first — don't block GTK main loop
-        p.set_state(Gst.State.NULL)
-        ret = p.get_state(timeout=500 * Gst.MSECOND)  # 500ms max
-        if ret[0] == Gst.StateChangeReturn.ASYNC:
-            # Pipeline is hung — force it in a thread so GTK stays responsive
-            def _force_kill():
+        # Run ALL teardown in a daemon thread.  set_state(NULL) itself
+        # can hang indefinitely on a deadlocked pipeline or stalled
+        # PipeWire source — must never run on the GTK main thread.
+        def _teardown():
+            if p:
                 try:
                     p.set_state(Gst.State.NULL)
-                    p.get_state(timeout=2 * Gst.SECOND)
+                    p.get_state(timeout=3 * Gst.SECOND)
                 except: pass
-            threading.Thread(target=_force_kill, daemon=True).start()
+            # Close portal session so xdph frees PipeWire buffers
+            if s:
+                try:
+                    conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                    conn.call_sync(PORTAL_BUS, s,
+                        "org.freedesktop.portal.Session", "Close",
+                        None, None, Gio.DBusCallFlags.NONE, 2000, None)
+                except: pass
+        threading.Thread(target=_teardown, daemon=True).start()
 
     def is_healthy(self):
         """Check if the pipeline is still producing frames."""
@@ -237,18 +304,105 @@ class CapturedWindow:
             pass
         return True
 
+    def _window_is_alive(self):
+        """Check if our tracked window still exists in Hyprland."""
+        if not self.address:
+            return False
+        try:
+            return self.address in {c.get("address") for c in hypr_clients()}
+        except:
+            return False
+
+    def _try_recover(self):
+        """Attempt pipeline recovery instead of ending.  Returns True if initiated."""
+        if self._ended:
+            return False
+        if self._restarting:
+            return True   # Recovery already scheduled/running — don't end
+        if self._restart_attempts >= self._max_restarts:
+            return False
+        if not self._window_is_alive():
+            return False
+        self._restart_attempts += 1
+        self._restarting = True   # Immediately — suppress further signals
+        # Exponential backoff: 500ms, 1s, 2s, 4s, 8s.
+        # xdph renegotiation storms last ~1s — back off so we
+        # restart AFTER the storm settles, not during it.
+        delay = min(500 * (2 ** (self._restart_attempts - 1)), 8000)
+        GLib.timeout_add(delay, self._try_pipeline_restart)
+        return True
+
+    def _try_pipeline_restart(self):
+        """Restart pipeline in a background thread (set_state can block)."""
+        if self._ended or not self.pipeline:
+            self._restarting = False
+            return False
+        p = self.pipeline
+        def _restart():
+            try:
+                p.set_state(Gst.State.NULL)
+                p.get_state(timeout=3 * Gst.SECOND)
+                ret = p.set_state(Gst.State.PLAYING)
+                ok = ret != Gst.StateChangeReturn.FAILURE
+            except:
+                ok = False
+            GLib.idle_add(self._on_restart_done, ok)
+        threading.Thread(target=_restart, daemon=True).start()
+        return False  # GLib.timeout: don't repeat
+
+    def _on_restart_done(self, success):
+        """Handle pipeline restart result on main thread."""
+        self._restarting = False
+        if self._ended:
+            return  # Destroyed while restarting
+        if success:
+            self._last_buffer_time = GLib.get_monotonic_time()
+        else:
+            alive = self._window_is_alive()
+            # Debug: trace recovery decision
+            with open("/tmp/shareframe-debug.log", "a") as _f:
+                _f.write(f"_on_restart_done FAIL: token={self.restore_token!r} alive={alive} attempts={self._restart_attempts}/{self._max_restarts} cb={self.on_recapture is not None}\n")
+            # Pipeline restarts can't fix a dead PipeWire node (e.g. xdph
+            # buffer exhaustion after resize).  If we have a restore token,
+            # request a full recapture — new portal session, fresh node.
+            if self.restore_token and alive and self.on_recapture:
+                self._why = "recapturing (new portal session)"
+                GLib.idle_add(self.on_recapture, self)
+            else:
+                self._why = f"recovery exhausted (token={self.restore_token is not None} alive={alive})"
+                self._end()
+
     def _on_bus_error(self, bus, msg):
         err, dbg = msg.parse_error()
-        # PipeWire node disappearing shows up as various errors
-        self._end()
+        # PipeWire errors can be transient (e.g. window resize causes stream
+        # renegotiation).  Try to recover if the window is still alive.
+        if self._try_recover():
+            self._why = f"recovering (error: {err.message if err else '?'})"
+        else:
+            self._why = f"bus error: {err.message if err else '?'}"
+            self._end()
+
+    def _on_eos(self, bus, msg):
+        """EOS may fire during PipeWire stream renegotiation — try recovery."""
+        if self._try_recover():
+            self._why = "recovering (EOS)"
+        else:
+            self._why = "EOS"
+            self._end()
 
     def _on_state_changed(self, bus, msg):
         if msg.src != self.pipeline:
             return
+        if self._restarting:
+            return  # Expected state changes during pipeline restart
         _, new, pending = msg.parse_state_changed()
         # If pipeline unexpectedly drops to NULL/READY while we expect PLAYING
         if not self._ended and new in (Gst.State.NULL, Gst.State.READY) and pending == Gst.State.VOID_PENDING:
-            self._end()
+            if self._try_recover():
+                self._why = f"recovering (state dropped to {new.value_nick})"
+            else:
+                self._why = f"state dropped to {new.value_nick}"
+                self._end()
 
     def _end(self):
         if self._ended:
@@ -268,7 +422,10 @@ class ShareFrame(Gtk.ApplicationWindow):
         self._pending_class = ""
         self._pending_title = ""
         self._pending_addr = None
+        self._pending_name = None
+        self._recapture_queue = []
         self._health_timer = None
+        self._hypr_listening = False
         self.portal = Portal(self._on_stream, self._on_perr)
         p = Gtk.CssProvider(); p.load_from_data(CSS.encode())
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
@@ -278,18 +435,30 @@ class ShareFrame(Gtk.ApplicationWindow):
         self.connect("destroy", self._cleanup)
         hypr_border_rule()
         hypr_hide_from_share()
+        # Clean stale temp files from crashed prior instances
+        for f in ("/tmp/shareframe-picked.json", PICKER_MODE_FILE):
+            try: os.unlink(f)
+            except FileNotFoundError: pass
         # Start health monitor — checks every 2s for dead windows/pipelines
         self._health_timer = GLib.timeout_add(2000, self._health_check)
+        # Listen to Hyprland events for focus-follows-share
+        self._start_hypr_listener()
 
     def _build_ui(self):
         hb = Gtk.HeaderBar(); hb.set_show_close_button(True)
         hb.set_title(APP_NAME); hb.set_subtitle("Share this window in your video call")
 
-        # Portal picker button (captures any window perfectly)
+        # Menu picker — all windows across all workspaces
         self.add_btn = Gtk.Button(label="＋ Add")
-        self.add_btn.set_tooltip_text("Open window picker  (Ctrl+N)")
-        self.add_btn.connect("clicked", lambda _: self._add_window())
+        self.add_btn.set_tooltip_text("Pick any window  (Ctrl+N)")
+        self.add_btn.connect("clicked", lambda _: self._add_window("menu"))
         hb.pack_start(self.add_btn)
+
+        # Visual picker — freeze screen + click a visible window
+        self.visual_btn = Gtk.Button(label="◎ Pick")
+        self.visual_btn.set_tooltip_text("Click a visible window  (Ctrl+Shift+N)")
+        self.visual_btn.connect("clicked", lambda _: self._add_window("visual"))
+        hb.pack_start(self.visual_btn)
 
         # Switch between captured windows
         self.pick_btn = Gtk.MenuButton(label="▾ Switch")
@@ -322,11 +491,14 @@ class ShareFrame(Gtk.ApplicationWindow):
 
     # ── Add via portal picker ─────────────────────────────────────────
 
-    def _add_window(self):
+    def _add_window(self, mode="menu"):
         if self._pending: return
-        self._pending = True; self.add_btn.set_sensitive(False)
+        self._pending = True; self.add_btn.set_sensitive(False); self.visual_btn.set_sensitive(False)
         self._pending_addr = None; self._pending_class = ""; self._pending_title = ""
-        self._set_status("Pick a window in the dialog…")
+        try:
+            with open(PICKER_MODE_FILE, "w") as f: f.write(mode)
+        except: pass
+        self._set_status("Click a window…" if mode == "visual" else "Pick a window from the list…")
         self.portal.capture()
 
     # ── Switch dropdown (already-captured windows) ─────────────────
@@ -350,6 +522,11 @@ class ShareFrame(Gtk.ApplicationWindow):
             lbl = Gtk.Label(label=f"{marker}{cap.name}")
             lbl.set_halign(Gtk.Align.START)
             hb.pack_start(lbl, True, True, 0)
+            edit_btn = Gtk.Button(label="✎")
+            edit_btn.set_tooltip_text("Rename (Ctrl+R)")
+            edit_btn.get_style_context().add_class("edit-btn")
+            edit_btn.connect("clicked", lambda _, idx=i: self._on_rename_from_dropdown(idx))
+            hb.pack_end(edit_btn, False, False, 0)
             row.add(hb); row._idx = i; self.wl.add(row)
         self.wl.show_all()
 
@@ -359,11 +536,63 @@ class ShareFrame(Gtk.ApplicationWindow):
         self.pick_btn.get_popover().popdown()
         self._activate(row._idx)
 
+    def _on_rename_from_dropdown(self, idx):
+        """Close the popover and open rename dialog."""
+        pop = self.pick_btn.get_popover()
+        pop.popdown(); pop.hide()
+        GLib.idle_add(self._rename_dialog, idx)
+
+    def _rename_dialog(self, idx):
+        """Show a non-blocking rename dialog (no nested main loop)."""
+        if not (0 <= idx < len(self.captures)): return
+        # If a rename dialog is already open, cancel it first
+        if getattr(self, '_rename_dlg', None):
+            self._rename_dlg.response(Gtk.ResponseType.CANCEL)
+        cap = self.captures[idx]
+        dlg = Gtk.Dialog(title="Rename Window", parent=self,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("OK", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.set_default_size(350, -1)
+        box = dlg.get_content_area()
+        box.set_margin_start(16); box.set_margin_end(16)
+        box.set_margin_top(8); box.set_margin_bottom(8); box.set_spacing(8)
+        lbl = Gtk.Label(label="Name:"); lbl.set_halign(Gtk.Align.START)
+        box.pack_start(lbl, False, False, 0)
+        entry = Gtk.Entry(); entry.set_text(cap.name)
+        entry.set_activates_default(True); entry.select_region(0, -1)
+        entry.get_style_context().add_class("rename-entry")
+        box.pack_start(entry, False, False, 0)
+        self._rename_dlg = dlg
+        dlg.connect("response", self._on_rename_response, cap, entry)
+        dlg.show_all()  # Returns immediately — no nested main loop
+
+    def _on_rename_response(self, dlg, response, cap, entry):
+        """Handle rename dialog result."""
+        new_name = entry.get_text().strip() if response == Gtk.ResponseType.OK else ""
+        dlg.destroy()
+        self._rename_dlg = None
+
+        # Validate: the capture may have been removed while dialog was open
+        if new_name and cap in self.captures:
+            cur = self.captures.index(cap)
+            if new_name != cap.name:
+                cap.name = new_name; self._tabs()
+                if cur == self.active:
+                    self._set_status(f"Sharing: {new_name}")
+                self._update_waybar()
+        elif new_name:
+            self._set_status("Window was removed during rename")
+
+        # Re-sync button sensitivity (_rm may have changed it)
+        self._build_popover()
+        self.pick_btn.set_sensitive(len(self.captures) >= 2)
 
     # ── Portal callbacks ─────────────────────────────────────────────────
 
-    def _on_stream(self, node_id, session):
-        self._pending = False; self.add_btn.set_sensitive(True)
+    def _on_stream(self, node_id, session, restore_token=None):
+        self._pending = False; self.add_btn.set_sensitive(True); self.visual_btn.set_sensitive(True)
 
         # Determine window name and address
         addr = self._pending_addr
@@ -378,14 +607,20 @@ class ShareFrame(Gtk.ApplicationWindow):
             if not name:
                 name, addr = self._identify_window(node_id)
 
+        # Recapture preserves the original name
+        if not name and self._pending_name:
+            name = self._pending_name
         if not name:
             self._capture_counter = getattr(self, '_capture_counter', 0) + 1
             name = f"Capture {self._capture_counter}"
 
         # Reset pending state
-        self._pending_class = ""; self._pending_title = ""; self._pending_addr = None
+        self._pending_class = ""; self._pending_title = ""
+        self._pending_addr = None; self._pending_name = None
 
-        cap = CapturedWindow(node_id, session, name, addr, self._on_ended)
+        cap = CapturedWindow(node_id, session, name, addr,
+            on_ended=self._on_ended, on_recapture=self._on_recapture,
+            restore_token=restore_token)
         widget = cap.build()
         self.captures.append(cap)
         sn = f"_c{id(cap)}_"
@@ -414,13 +649,67 @@ class ShareFrame(Gtk.ApplicationWindow):
         self._update_waybar()
         self.show_all()
         if len(self.captures) < 2: self.tab_bar.hide()
+        # Drain recapture queue — process next waiting window
+        if self._recapture_queue:
+            nxt = self._recapture_queue.pop(0)
+            GLib.timeout_add(300, self._start_recapture,
+                nxt["token"], nxt["addr"], nxt["name"], nxt["session"])
 
     def _on_perr(self, msg):
-        self._pending = False; self.add_btn.set_sensitive(True)
+        self._pending = False; self.add_btn.set_sensitive(True); self.visual_btn.set_sensitive(True)
         self._set_status(msg)
+        # Portal error during recapture — try next in queue
+        if self._recapture_queue:
+            nxt = self._recapture_queue.pop(0)
+            GLib.timeout_add(300, self._start_recapture,
+                nxt["token"], nxt["addr"], nxt["name"], nxt["session"])
+
+    def _on_recapture(self, cap):
+        """Stream died but window is alive — recapture via restore token."""
+        if cap not in self.captures:
+            return
+        info = {"token": cap.restore_token, "addr": cap.address,
+                "name": cap.name, "session": cap.session}
+        # Detach session so destroy() doesn't re-close it
+        cap.session = None
+        idx = self.captures.index(cap)
+        self._rm(idx)
+        if self._pending:
+            # Another recapture is in flight — queue this one
+            self._recapture_queue.append(info)
+            self._set_status(f"Queued recapture: {info['name']}")
+            return
+        self._set_status(f"Recapturing: {info['name']}...")
+        self._start_recapture(info["token"], info["addr"],
+                              info["name"], info["session"])
+
+    def _start_recapture(self, token, addr, name, old_session):
+        """Close old portal session, wait for xdph, then create fresh one."""
+        # Close old session so xdph frees PipeWire buffers
+        if old_session:
+            try:
+                self.portal.conn.call_sync(PORTAL_BUS, old_session,
+                    "org.freedesktop.portal.Session", "Close",
+                    None, None, Gio.DBusCallFlags.NONE, 2000, None)
+            except: pass
+        self._pending = True
+        self.add_btn.set_sensitive(False); self.visual_btn.set_sensitive(False)
+        self._pending_addr = addr
+        self._pending_name = name
+        self._pending_class = ""; self._pending_title = ""
+        GLib.timeout_add(500, self._do_recapture, token)
+        return False  # For GLib.timeout_add chains
+
+    def _do_recapture(self, token):
+        """Delayed recapture — gives xdph time to free old buffers."""
+        self.portal.capture(restore_token=token)
+        return False  # Don't repeat
 
     def _on_ended(self, cap):
-        if cap in self.captures: self._rm(self.captures.index(cap))
+        if cap in self.captures:
+            why = getattr(cap, '_why', 'unknown')
+            self._set_status(f"Lost: {cap.name} ({why})")
+            self._rm(self.captures.index(cap))
 
     # ── Health monitoring ────────────────────────────────────────────────
 
@@ -446,17 +735,34 @@ class ShareFrame(Gtk.ApplicationWindow):
         now = GLib.get_monotonic_time()
         STALE_THRESHOLD = 5_000_000  # 5 seconds in microseconds
         dead = []
+        recapture = []
         for cap in self.captures:
             if cap.address and cap.address not in live_addrs:
-                dead.append(cap)  # Window closed
-            elif not cap._ended and (now - cap._last_buffer_time) > STALE_THRESHOLD:
-                dead.append(cap)  # Stream dead — no frames for 5s
+                cap._why = "address gone from hyprctl"
+                dead.append(cap)
+            elif not cap._ended and not cap._restarting and (now - cap._last_buffer_time) > STALE_THRESHOLD:
+                stale_s = (now - cap._last_buffer_time) / 1_000_000
+                # Window still alive + has restore token?  Recapture
+                # instead of killing — the PipeWire node is dead but
+                # a fresh portal session will get new buffers.
+                if cap.restore_token and cap.address in live_addrs and cap.on_recapture:
+                    cap._restarting = True  # Suppress future health checks
+                    cap._why = f"stale recapture ({stale_s:.1f}s)"
+                    recapture.append(cap)
+                else:
+                    cap._why = f"no frames for {stale_s:.1f}s"
+                    dead.append(cap)
 
-        # Remove dead captures (iterate copy since _rm mutates the list)
+        # Recapture stale-but-alive windows via fresh portal sessions
+        for cap in recapture:
+            if cap in self.captures:
+                GLib.idle_add(self._on_recapture, cap)
+
+        # Remove truly dead captures
         for cap in dead:
             if cap in self.captures:
                 idx = self.captures.index(cap)
-                self._set_status(f"Window closed: {cap.name}")
+                self._set_status(f"Lost: {cap.name} ({cap._why})")
                 self._rm(idx)
 
         return True  # Keep timer running
@@ -474,9 +780,12 @@ class ShareFrame(Gtk.ApplicationWindow):
         self._pending_addr = aw["address"]
         self._pending_class = aw.get("class", "")
         self._pending_title = aw.get("title", "")
-        self._pending = True; self.add_btn.set_sensitive(False)
+        self._pending = True; self.add_btn.set_sensitive(False); self.visual_btn.set_sensitive(False)
         display = self._pending_class or self._pending_title[:30]
         self._set_status(f"Confirm {display} in the picker…")
+        try:
+            with open(PICKER_MODE_FILE, "w") as f: f.write("visual")
+        except: pass
         self.portal.capture()
 
     def remove_active(self):
@@ -487,6 +796,13 @@ class ShareFrame(Gtk.ApplicationWindow):
 
     def prev_window(self):
         if len(self.captures) > 1: self._activate((self.active-1) % len(self.captures))
+
+    def rename_active(self, new_name):
+        if 0 <= self.active < len(self.captures):
+            self.captures[self.active].name = new_name
+            self._tabs()
+            self._set_status(f"Sharing: {new_name}")
+            self._update_waybar()
 
     def list_windows(self):
         return [{"index":i,"name":c.name,"active":i==self.active} for i,c in enumerate(self.captures)]
@@ -560,7 +876,10 @@ class ShareFrame(Gtk.ApplicationWindow):
         c, s = bool(ev.state & Gdk.ModifierType.CONTROL_MASK), bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
         if not c: return False
         k = ev.keyval
-        if k == Gdk.KEY_n: self.add_btn.clicked()
+        if k == Gdk.KEY_n:
+            if s: self._add_window("visual")
+            else: self._add_window("menu")
+        elif k == Gdk.KEY_r: self._rename_dialog(self.active)
         elif k == Gdk.KEY_p: self.pick_btn.clicked()
         elif k == Gdk.KEY_w: self.remove_active()
         elif k == Gdk.KEY_q: self.force_quit()
@@ -660,7 +979,57 @@ class ShareFrame(Gtk.ApplicationWindow):
             # Signal waybar to update (SIGRTMIN+12 = signal 44)
             subprocess.run(["pkill", "-RTMIN+12", "waybar"], capture_output=True, timeout=1)
         except: pass
+    # ── Hyprland event listener (focus-follows-share) ─────────────────
+
+    def _start_hypr_listener(self):
+        """Connect to Hyprland's event socket for instant focus tracking."""
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        xdg = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        sock_path = f"{xdg}/hypr/{sig}/.socket2.sock"
+        if not sig or not os.path.exists(sock_path):
+            return
+        self._hypr_listening = True
+
+        def _listen():
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(sock_path)
+                s.settimeout(2.0)
+                buf = ""
+                while self._hypr_listening:
+                    try:
+                        data = s.recv(4096).decode(errors="replace")
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    buf += data
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.startswith("activewindowv2>>"):
+                            addr = "0x" + line[len("activewindowv2>>"):]
+                            GLib.idle_add(self._on_focus_change, addr)
+                s.close()
+            except: pass
+
+        threading.Thread(target=_listen, daemon=True).start()
+
+    def _on_focus_change(self, addr):
+        """Auto-switch displayed capture when user focuses a captured window."""
+        if self._pending:  return  # Don't switch while adding a window
+        for i, cap in enumerate(self.captures):
+            if cap.address == addr and i != self.active:
+                self._activate(i)
+                return
+
     def _cleanup(self, _):
+        # Close any open rename dialog
+        if getattr(self, '_rename_dlg', None):
+            try: self._rename_dlg.destroy()
+            except: pass
+            self._rename_dlg = None
+        # Stop Hyprland event listener
+        self._hypr_listening = False
         # Stop health monitoring
         if self._health_timer:
             GLib.source_remove(self._health_timer)
@@ -698,6 +1067,11 @@ class IPC:
         m = {"grab":self.w.grab_focused,"next":self.w.next_window,"prev":self.w.prev_window,
              "remove":self.w.remove_active,"quit":self.w.force_quit}
         if cmd in m: GLib.idle_add(m[cmd]); return "OK"
+        if cmd.startswith("rename "):
+            name = cmd[7:].strip()
+            if not name: return "ERR: name required"
+            GLib.idle_add(self.w.rename_active, name); return "OK"
+        if cmd == "rename": return "ERR: usage: shareframe rename <name>"
         if cmd == "list":
             e = threading.Event(); r = {}
             def g(): r["d"] = self.w.list_windows(); e.set()
@@ -730,11 +1104,17 @@ class App(Gtk.Application):
 
 def main():
     p = argparse.ArgumentParser(prog="shareframe")
-    p.add_argument("command", nargs="?", choices=["grab","next","prev","remove","list","quit"])
+    p.add_argument("command", nargs="?", choices=["grab","next","prev","remove","rename","list","quit"])
+    p.add_argument("extra", nargs="*", help="Arguments (e.g. name for rename)")
     p.add_argument("--width", type=int, default=1920); p.add_argument("--height", type=int, default=1080)
     a = p.parse_args()
     if a.command:
-        r = send_ipc(a.command)
+        if a.command == "rename":
+            name = " ".join(a.extra) if a.extra else ""
+            if not name: print("Usage: shareframe rename <name>"); sys.exit(1)
+            r = send_ipc(f"rename {name}")
+        else:
+            r = send_ipc(a.command)
         if r is None: print("Not running. Launch: shareframe"); sys.exit(1)
         if a.command == "list":
             try: ws = json.loads(r)

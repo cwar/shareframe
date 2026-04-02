@@ -22,6 +22,14 @@ echo "Checking dependencies..."
 check hyprctl "Install Hyprland"
 check grim    "pacman -S grim"
 
+# Menu picker needs at least one dmenu-compatible tool
+if command -v wofi &>/dev/null || command -v rofi &>/dev/null || command -v bemenu &>/dev/null; then
+    printf "  ✓ menu picker (wofi/rofi/bemenu)\n"
+else
+    printf "  ✗ menu picker  (pacman -S wofi  — or rofi/bemenu)\n"
+    ok=false
+fi
+
 if /usr/bin/python3 -c "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk, GdkPixbuf, Gio" 2>/dev/null; then
     echo "  ✓ python3 + PyGObject + GTK3"
 else

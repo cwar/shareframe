@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# ShareFrame click-to-pick window selector for xdg-desktop-portal-hyprland.
+# ShareFrame window picker for xdg-desktop-portal-hyprland.
 #
-# Uses hyprpicker to freeze screen with crosshair cursor, then slurp -r
-# to snap-select a window by clicking on it (same UX as the screenshot tool).
+# Two modes controlled by /tmp/shareframe-picker-mode-$UID:
+#   visual  — freeze screen + crosshair click (current workspace only)
+#   menu    — searchable list of all windows (all workspaces)
 #
 # Protocol:
 #   Input:  XDPH_WINDOW_SHARING_LIST env var
@@ -10,10 +11,17 @@
 
 set -euo pipefail
 
-# ── Build XDPH address → handle map ─────────────────────────────────
-# XDPH format: {handle}[HC>]{class}[HT>]{title}[HE>]{address}[HA>]...
+# ── Read picker mode ────────────────────────────────────────────────
 
-declare -A XDPH_HANDLE_FOR  # hex_address -> handle
+MODE_FILE="/tmp/shareframe-picker-mode-$(id -u)"
+MODE="menu"
+[[ -f "$MODE_FILE" ]] && { MODE=$(cat "$MODE_FILE" 2>/dev/null || echo "menu"); rm -f "$MODE_FILE"; }
+
+# ── Parse XDPH window sharing list ──────────────────────────────────
+# Format: {handle}[HC>]{class}[HT>]{title}[HE>]{address}[HA>]...
+
+declare -A ADDR_HANDLE ADDR_CLASS ADDR_TITLE
+ADDRS=()
 RAW="${XDPH_WINDOW_SHARING_LIST:-}"
 
 while [[ -n "$RAW" && "$RAW" == *"[HC>"* ]]; do
@@ -23,100 +31,155 @@ while [[ -n "$RAW" && "$RAW" == *"[HC>"* ]]; do
     address="${RAW%%\[HA\>]*}";  RAW="${RAW#*\[HA\>]}"
 
     hex=$(printf "0x%x" "$address" 2>/dev/null || echo "")
-    [[ -n "$hex" ]] && XDPH_HANDLE_FOR["$hex"]="$handle"
+    [[ -n "$hex" && "$hex" != "0x0" ]] || continue
+    ADDR_HANDLE["$hex"]="$handle"
+    ADDR_CLASS["$hex"]="$class"
+    ADDR_TITLE["$hex"]="$title"
+    ADDRS+=("$hex")
 done
 
-# ── Get visible window rects for slurp ───────────────────────────────
+[[ ${#ADDRS[@]} -gt 0 ]] || { notify-send "ShareFrame" "No windows available" -t 2000; exit 1; }
 
-ACTIVE_WS=$(hyprctl monitors -j | jq -r '.[] | select(.focused) | .activeWorkspace.id')
+# ── Ghostty → tmux session mapping ──────────────────────────────────
 
-# Build "X,Y WxH" rects for all visible windows (excluding shareframe)
-RECTS=$(hyprctl -j clients | jq -r --argjson ws "$ACTIVE_WS" '
-    .[] | select(.workspace.id == $ws and .mapped == true and .class != "shareframe")
-    | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"')
+declare -A TMUX_NAME
+mapfile -t _tl < <(tmux list-clients -F '#{client_pid} #{window_name}' 2>/dev/null | sort -n || true)
+mapfile -t _ga < <(hyprctl -j clients 2>/dev/null | \
+    jq -r '[.[] | select(.class | ascii_downcase | contains("ghostty"))] | sort_by(.stableId) | .[].address' || true)
 
-if [[ -z "$RECTS" ]]; then
-    notify-send "ShareFrame" "No visible windows to pick" -t 2000
-    exit 1
+if [[ ${#_tl[@]} -eq ${#_ga[@]} && ${#_tl[@]} -gt 0 ]]; then
+    for i in "${!_ga[@]}"; do TMUX_NAME["${_ga[$i]}"]="${_tl[$i]#* }"; done
 fi
 
-# ── Freeze screen + crosshair, click to select ──────────────────────
+# ── Display name for an address ──────────────────────────────────────
 
-hyprpicker -r -z >/dev/null 2>&1 &
-HPID=$!
-sleep 0.1
-
-SELECTION=$(echo "$RECTS" | slurp -r \
-    -b 00000066 -c 00ff88cc -s 00ff8833 -w 3 \
-    -f "%x,%y %wx%h" 2>/dev/null) || { kill $HPID 2>/dev/null; exit 1; }
-
-kill $HPID 2>/dev/null
-wait $HPID 2>/dev/null
-
-[[ -z "$SELECTION" ]] && exit 1
-
-# ── Match clicked rect to Hyprland window ────────────────────────────
-
-SEL_X="${SELECTION%%,*}"
-_rest="${SELECTION#*,}"
-SEL_Y="${_rest%% *}"
-
-WINDOW_JSON=$(hyprctl -j clients | jq -c --argjson x "$SEL_X" --argjson y "$SEL_Y" --argjson ws "$ACTIVE_WS" '
-    .[] | select(.workspace.id == $ws and .at[0] == $x and .at[1] == $y)' | head -1)
-
-if [[ -z "$WINDOW_JSON" ]]; then
-    notify-send "ShareFrame" "Couldn't identify window at click" -t 2000
-    exit 1
-fi
-
-WIN_ADDR=$(echo "$WINDOW_JSON" | jq -r '.address')
-WIN_CLASS=$(echo "$WINDOW_JSON" | jq -r '.class')
-WIN_TITLE=$(echo "$WINDOW_JSON" | jq -r '.title')
-
-# ── Find XDPH handle for this window ────────────────────────────────
-
-XDPH_HANDLE="${XDPH_HANDLE_FOR[$WIN_ADDR]:-}"
-
-if [[ -z "$XDPH_HANDLE" ]]; then
-    notify-send "ShareFrame" "Window not in portal's capture list" -t 2000
-    exit 1
-fi
-
-# ── Write selection info for ShareFrame naming ───────────────────────
-
-# Build friendly display name
-DISPLAY_NAME=""
-
-# Ghostty: try tmux session mapping (sorted by stableId ↔ tmux client PID)
-if [[ "${WIN_CLASS,,}" == *ghostty* ]]; then
-    mapfile -t TMUX_LINES < <(tmux list-clients -F '#{client_pid} #{window_name}' 2>/dev/null | sort -n || true)
-    mapfile -t GHOSTTY_ADDRS < <(hyprctl -j clients 2>/dev/null | \
-        jq -r '[.[] | select(.class | ascii_downcase | contains("ghostty"))] | sort_by(.stableId) | .[].address')
-
-    if [[ ${#TMUX_LINES[@]} -eq ${#GHOSTTY_ADDRS[@]} && ${#TMUX_LINES[@]} -gt 0 ]]; then
-        for i in "${!GHOSTTY_ADDRS[@]}"; do
-            if [[ "${GHOSTTY_ADDRS[$i]}" == "$WIN_ADDR" ]]; then
-                wname="${TMUX_LINES[$i]#* }"
-                DISPLAY_NAME="  $wname"
-                break
-            fi
-        done
-    fi
-fi
-
-if [[ -z "$DISPLAY_NAME" ]]; then
-    if [[ -n "$WIN_TITLE" && "$WIN_TITLE" != "$WIN_CLASS" && "$WIN_TITLE" != "Ghostty" ]]; then
-        DISPLAY_NAME="$WIN_CLASS — ${WIN_TITLE:0:55}"
+_display_name() {
+    local a="$1" c="${ADDR_CLASS[$1]}" t="${ADDR_TITLE[$1]}"
+    if [[ -n "${TMUX_NAME[$a]+x}" ]]; then
+        echo "  ${TMUX_NAME[$a]}"
+    elif [[ -n "$t" && "$t" != "$c" && "$t" != "null" && "$t" != "Ghostty" ]]; then
+        echo "$c — ${t:0:55}"
     else
-        DISPLAY_NAME="$WIN_CLASS"
+        echo "$c"
     fi
-fi
+}
+
+# ══════════════════════════════════════════════════════════════════════
+#  Visual mode — freeze screen + click to select (current workspace)
+# ══════════════════════════════════════════════════════════════════════
+
+_pick_visual() {
+    local aws
+    aws=$(hyprctl monitors -j | jq -r '.[] | select(.focused) | .activeWorkspace.id')
+
+    local rects
+    rects=$(hyprctl -j clients | jq -r --argjson ws "$aws" '
+        .[] | select(.workspace.id == $ws and .mapped == true and .class != "shareframe")
+        | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"')
+
+    [[ -n "$rects" ]] || { notify-send "ShareFrame" "No visible windows" -t 2000; exit 1; }
+
+    hyprpicker -r -z >/dev/null 2>&1 &
+    local hpid=$!; sleep 0.1
+
+    local sel
+    sel=$(echo "$rects" | slurp -r -b 00000066 -c 00ff88cc -s 00ff8833 -w 3 \
+        -f "%x,%y %wx%h" 2>/dev/null) || { kill $hpid 2>/dev/null; exit 1; }
+    kill $hpid 2>/dev/null; wait $hpid 2>/dev/null
+
+    [[ -n "$sel" ]] || exit 1
+
+    local sx="${sel%%,*}" _r="${sel#*,}" sy
+    sy="${_r%% *}"
+
+    local wj
+    wj=$(hyprctl -j clients | jq -c --argjson x "$sx" --argjson y "$sy" --argjson ws "$aws" '
+        .[] | select(.workspace.id == $ws and .at[0] == $x and .at[1] == $y)' | head -1)
+
+    [[ -n "$wj" ]] || { notify-send "ShareFrame" "Couldn't identify window" -t 2000; exit 1; }
+
+    WIN_ADDR=$(echo "$wj" | jq -r '.address')
+    [[ -n "${ADDR_HANDLE[$WIN_ADDR]:-}" ]] || \
+        { notify-send "ShareFrame" "Window not in portal list" -t 2000; exit 1; }
+}
+
+# ══════════════════════════════════════════════════════════════════════
+#  Menu mode — searchable list of all windows (all workspaces)
+# ══════════════════════════════════════════════════════════════════════
+
+_pick_menu() {
+    # Get workspace info for each window
+    declare -A _ws_for
+    while IFS='|' read -r a wn wi; do
+        _ws_for["$a"]="${wn:-$wi}"
+    done < <(hyprctl -j clients | jq -r '.[] | "\(.address)|\(.workspace.name // "")|\(.workspace.id)"')
+
+    local focused
+    focused=$(hyprctl -j activewindow 2>/dev/null | jq -r '.address // empty' 2>/dev/null || true)
+
+    # Build menu entries — focused window will be placed first
+    declare -A _ea   # entry → address
+    local _fe=""      # focused entry
+    local _entries=()
+
+    for a in "${ADDRS[@]}"; do
+        local c="${ADDR_CLASS[$a]}" ws="${_ws_for[$a]:-?}"
+        [[ "${c,,}" == "shareframe" ]] && continue
+
+        local name
+        name=$(_display_name "$a")
+        local e="[$ws]  $name"
+        e="${e//$'\n'/ }"
+
+        # Deduplicate entries with same display text
+        [[ -n "${_ea[$e]+x}" ]] && e="$e  ${a##0x}"
+
+        _ea["$e"]="$a"
+        [[ "$a" == "$focused" ]] && _fe="$e" || _entries+=("$e")
+    done
+
+    [[ -n "$_fe" ]] && _entries=("$_fe" "${_entries[@]}")
+    [[ ${#_entries[@]} -gt 0 ]] || { notify-send "ShareFrame" "No windows to pick" -t 2000; exit 1; }
+
+    # Show searchable menu — try wofi, rofi, bemenu in order
+    local sel=""
+    if command -v wofi &>/dev/null; then
+        sel=$(printf '%s\n' "${_entries[@]}" | wofi --dmenu \
+            --prompt "Share window" --width 700 \
+            --cache-file /dev/null --insensitive 2>/dev/null) || exit 1
+    elif command -v rofi &>/dev/null; then
+        sel=$(printf '%s\n' "${_entries[@]}" | rofi -dmenu \
+            -p "Share window" -i 2>/dev/null) || exit 1
+    elif command -v bemenu &>/dev/null; then
+        sel=$(printf '%s\n' "${_entries[@]}" | bemenu \
+            -p "Share window" -i 2>/dev/null) || exit 1
+    else
+        notify-send "ShareFrame" "Install wofi, rofi, or bemenu for window list" -t 3000
+        exit 1
+    fi
+
+    [[ -n "$sel" ]] || exit 1
+
+    WIN_ADDR="${_ea[$sel]:-}"
+    [[ -n "$WIN_ADDR" ]] || { notify-send "ShareFrame" "Selection not recognized" -t 2000; exit 1; }
+    [[ -n "${ADDR_HANDLE[$WIN_ADDR]:-}" ]] || \
+        { notify-send "ShareFrame" "Window not in portal list" -t 2000; exit 1; }
+}
+
+# ── Run selected mode ───────────────────────────────────────────────
+
+WIN_ADDR=""
+if [[ "$MODE" == "visual" ]]; then _pick_visual; else _pick_menu; fi
+
+# ── Write picked info for ShareFrame naming ──────────────────────────
+
+DN=$(_display_name "$WIN_ADDR")
 
 printf '{"address":"%s","class":"%s","title":"%s","display":"%s"}' \
-    "$WIN_ADDR" "$WIN_CLASS" "$WIN_TITLE" "$DISPLAY_NAME" \
+    "$WIN_ADDR" "${ADDR_CLASS[$WIN_ADDR]}" "${ADDR_TITLE[$WIN_ADDR]}" "$DN" \
     > /tmp/shareframe-picked.json 2>/dev/null
 
 # ── Return XDPH selection ────────────────────────────────────────────
 # 'r' flag = auto-enable restore token
 
-echo "[SELECTION]r/window:${XDPH_HANDLE}"
+echo "[SELECTION]r/window:${ADDR_HANDLE[$WIN_ADDR]}"
