@@ -15,7 +15,12 @@ set -euo pipefail
 
 MODE_FILE="/tmp/shareframe-picker-mode-$(id -u)"
 MODE="menu"
-[[ -f "$MODE_FILE" ]] && { MODE=$(cat "$MODE_FILE" 2>/dev/null || echo "menu"); rm -f "$MODE_FILE"; }
+FROM_SHAREFRAME=false
+if [[ -f "$MODE_FILE" ]]; then
+    MODE=$(cat "$MODE_FILE" 2>/dev/null || echo "menu")
+    rm -f "$MODE_FILE"
+    FROM_SHAREFRAME=true
+fi
 
 # ── Parse XDPH window sharing list ──────────────────────────────────
 # Format: {handle}[HC>]{class}[HT>]{title}[HE>]{address}[HA>]...
@@ -73,9 +78,14 @@ _pick_visual() {
     aws=$(hyprctl monitors -j | jq -r '.[] | select(.focused) | .activeWorkspace.id')
 
     local rects
-    rects=$(hyprctl -j clients | jq -r --argjson ws "$aws" '
-        .[] | select(.workspace.id == $ws and .mapped == true and .class != "shareframe")
-        | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"')
+    local jq_filter
+    if $FROM_SHAREFRAME; then
+        jq_filter='.[] | select(.workspace.id == $ws and .mapped == true and .class != "shareframe")'
+    else
+        jq_filter='.[] | select(.workspace.id == $ws and .mapped == true)'
+    fi
+    rects=$(hyprctl -j clients | jq -r --argjson ws "$aws" \
+        "$jq_filter"' | "\(.at[0]),\(.at[1]) \(.size[0])x\(.size[1])"')
 
     [[ -n "$rects" ]] || { notify-send "ShareFrame" "No visible windows" -t 2000; exit 1; }
 
@@ -124,7 +134,7 @@ _pick_menu() {
 
     for a in "${ADDRS[@]}"; do
         local c="${ADDR_CLASS[$a]}" ws="${_ws_for[$a]:-?}"
-        [[ "${c,,}" == "shareframe" ]] && continue
+        [[ "${c,,}" == "shareframe" ]] && $FROM_SHAREFRAME && continue
 
         local name
         name=$(_display_name "$a")

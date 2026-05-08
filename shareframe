@@ -68,8 +68,13 @@ def hypr_tag_active(addr, add=True):
     else:   _hypr("dispatch", "tagwindow", "--", f"-{SHARE_TAG_ACTIVE}", f"address:{addr}")
 
 def hypr_hide_from_share():
-    """Hide ShareFrame from screen share pickers so you can't capture yourself."""
-    _hypr("keyword", "windowrule no_screen_share on, match:class shareframe")
+    """Ensure ShareFrame is visible to Meet/Zoom share pickers.
+
+    Self-capture is already prevented by shareframe-picker filtering
+    out class=shareframe in both menu and visual modes.
+    Explicitly set 'off' to clear stale 'on' rules from prior versions.
+    """
+    _hypr("keyword", "windowrule no_screen_share off, match:class shareframe")
 
 # ── CSS ──────────────────────────────────────────────────────────────────
 
@@ -415,6 +420,8 @@ class CapturedWindow:
 class ShareFrame(Gtk.ApplicationWindow):
     def __init__(self, app, w=1920, h=1080):
         super().__init__(application=app, title=APP_NAME)
+        self._base_title = APP_NAME
+
         self.set_default_size(w, h)
         self.captures: list[CapturedWindow] = []
         self.active = -1
@@ -646,7 +653,7 @@ class ShareFrame(Gtk.ApplicationWindow):
         self.pick_btn.set_sensitive(len(self.captures) >= 2)
         self._tabs()
         self._set_status(f"Sharing: {name}")
-        self._update_waybar()
+        self._update_waybar(); self._sync_title()
         self.show_all()
         if len(self.captures) < 2: self.tab_bar.hide()
         # Drain recapture queue — process next waiting window
@@ -802,7 +809,7 @@ class ShareFrame(Gtk.ApplicationWindow):
             self.captures[self.active].name = new_name
             self._tabs()
             self._set_status(f"Sharing: {new_name}")
-            self._update_waybar()
+            self._update_waybar(); self._sync_title()
 
     def list_windows(self):
         return [{"index":i,"name":c.name,"active":i==self.active} for i,c in enumerate(self.captures)]
@@ -832,9 +839,17 @@ class ShareFrame(Gtk.ApplicationWindow):
             try: self.stack.set_visible_child_name("__empty__")
             except: pass
             self.rem_btn.set_sensitive(False); self._set_status("Ready")
-            self._update_waybar()
+            self._update_waybar(); self._sync_title()
         self.pick_btn.set_sensitive(len(self.captures) >= 2)
         self._tabs()
+
+    def _sync_title(self):
+        """Update the window title to reflect the active capture."""
+        if 0 <= self.active < len(self.captures):
+            name = self.captures[self.active].name
+            self.set_title(f"{self._base_title} ‹ {name} ›")
+        else:
+            self.set_title(self._base_title)
 
     def _activate(self, idx):
         if not (0 <= idx < len(self.captures)): return
@@ -847,7 +862,7 @@ class ShareFrame(Gtk.ApplicationWindow):
         cap.play()  # Ensure playing (no-op if already running)
         self.stack.set_visible_child_name(f"_c{id(cap)}_")
         self._tabs(); self._set_status(f"Sharing: {cap.name}")
-        self._update_waybar()
+        self._update_waybar(); self._sync_title()
 
     def _tabs(self):
         for ch in self.tab_bar.get_children(): self.tab_bar.remove(ch)
